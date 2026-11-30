@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from sentinel.backtest.strategies.base import BarContext, Strategy
+from sentinel.core.models import Signal
 
 if TYPE_CHECKING:
     from sentinel.eval.experiment import ExperimentContext
@@ -27,11 +28,19 @@ class InstrumentedStrategy:
     """Wrap a rule ``Strategy`` to count decisions/signals and time each ``on_bar``."""
 
     inner: Strategy
+    # None: consult the rule every bar. Otherwise only on the agent pipelines' decision bars
+    # (same index rule as the engine), so every system acts on the same dates.
+    cadence: str | int | None = None
     decisions: int = 0
     signals: int = 0
     wall_ms_total: int = 0
 
     def on_bar(self, context: BarContext) -> Any:
+        if self.cadence is not None:
+            from sentinel.backtest.engine import _is_cadence_step
+
+            if not _is_cadence_step(len(context.history) - 1, self.cadence):
+                return Signal(action="HOLD", size=None)
         started = time.perf_counter()
         decision = self.inner.on_bar(context)
         self.wall_ms_total += int((time.perf_counter() - started) * 1000)
@@ -124,10 +133,17 @@ def _build_sentinel(
     return build
 
 
+def rule_cadence(ctx: ExperimentContext) -> str | int | None:
+    """Decision cadence for rule/RL pipelines: every bar, or the agents' cadence when ``rule_cadence='same'``."""
+
+    return ctx.spec.cadence if ctx.spec.rule_cadence == "same" else None
+
+
 def _build_rule(factory: Callable[[dict[str, Any]], Strategy]) -> Callable[[ExperimentContext, str], BuiltPipeline]:
     def build(ctx: ExperimentContext, symbol: str) -> BuiltPipeline:
         params = dict(ctx.strategy_params or {})
-        strategy = InstrumentedStrategy(factory(params))
+        params["_prehistory"] = ctx.prehistory.get(symbol.upper())
+        strategy = InstrumentedStrategy(factory(params), cadence=rule_cadence(ctx))
         return BuiltPipeline(kind="rule", strategy=strategy, summarize=strategy.summary)
 
     return build
@@ -137,6 +153,16 @@ def _sma_cross(params: dict[str, Any]) -> Strategy:
     from sentinel.backtest.strategies.sma_cross import SMACrossStrategy
 
     return SMACrossStrategy(**{k: v for k, v in params.items() if k in {"short_window", "long_window", "size"}})
+
+
+def _sma_trend(params: dict[str, Any]) -> Strategy:
+    from sentinel.backtest.strategies.sma_trend import SMATrendStrategy
+
+    return SMATrendStrategy(
+        short_window=int(params.get("trend_short_window", 20)),
+        long_window=int(params.get("trend_long_window", 50)),
+        prehistory=params.get("_prehistory"),
+    )
 
 
 def _buy_hold(params: dict[str, Any]) -> Strategy:
@@ -156,7 +182,7 @@ def _build_finrl(ctx: ExperimentContext, symbol: str) -> BuiltPipeline:
         warmup_bars=int(params.get("finrl_warmup_bars", 50)),
         prehistory=ctx.prehistory.get(symbol.upper()),
     )
-    strategy = InstrumentedStrategy(inner)
+    strategy = InstrumentedStrategy(inner, cadence=rule_cadence(ctx))
 
     def summarize() -> dict[str, Any]:
         summary = strategy.summary()
@@ -167,7 +193,18 @@ def _build_finrl(ctx: ExperimentContext, symbol: str) -> BuiltPipeline:
     return BuiltPipeline(kind="rule", strategy=strategy, summarize=summarize, notes=inner.notes)
 
 
-def _build_tradingagents(ctx: ExperimentContext, symbol: str) -> BuiltPipeline:
+def _build_tradingagents(
+    analysts: tuple[str, ...] | None = None,
+) -> Callable[[ExperimentContext, str], BuiltPipeline]:
+    def build(ctx: ExperimentContext, symbol: str) -> BuiltPipeline:
+        return _build_tradingagents_for(ctx, symbol, analysts)
+
+    return build
+
+
+def _build_tradingagents_for(
+    ctx: ExperimentContext, symbol: str, analysts: tuple[str, ...] | None
+) -> BuiltPipeline:
     """TradingAgents on the same provider/models as the Sentinel rows of this experiment."""
 
     from sentinel.eval.sentinel_adapter import summarize_traces
@@ -182,16 +219,19 @@ def _build_tradingagents(ctx: ExperimentContext, symbol: str) -> BuiltPipeline:
     rounds = int(params.get("ta_debate_rounds", 1))
     factory = params.get("ta_graph_factory")  # tests inject a fake graph here
     if factory is None:
-        workdir = ctx.spec.resolved_out_dir() / "tradingagents" / symbol.upper()
+        suffix = "" if analysts is None else "_" + "-".join(analysts)
+        workdir = ctx.spec.resolved_out_dir() / f"tradingagents{suffix}" / symbol.upper()
         factory = default_graph_factory(
             tradingagents_config(
                 provider=llm.provider, quick_model=llm.quick_model, deep_model=llm.deep_model,
                 workdir=workdir, max_debate_rounds=rounds, max_risk_rounds=rounds,
+                selected_analysts=analysts,
             )
         )
     adapter = TradingAgentsPipelineAdapter(graph_factory=factory, symbol=symbol.upper(), mandate=ctx.mandate, conn=ctx.conn)
     llm_config = {"provider": llm.provider, "quick_model": llm.quick_model, "deep_model": llm.deep_model,
-                  "debate_rounds": rounds, "max_position_pct_equity": ctx.mandate.max_position_pct_equity}
+                  "debate_rounds": rounds, "max_position_pct_equity": ctx.mandate.max_position_pct_equity,
+                  "analysts": list(analysts) if analysts else ["market", "social", "news", "fundamentals"]}
 
     def summarize() -> dict[str, Any]:
         return {**summarize_traces(adapter.traces), "llm": llm_config}
@@ -202,6 +242,35 @@ def _build_tradingagents(ctx: ExperimentContext, symbol: str) -> BuiltPipeline:
         summarize=summarize,
         notes=lambda: [f"{t.as_of}: {t.error}" for t in adapter.traces if t.error],
     )
+
+
+def _build_rl_v2(param: str) -> Callable[[ExperimentContext, str], BuiltPipeline]:
+    def build(ctx: ExperimentContext, symbol: str) -> BuiltPipeline:
+        return _build_rl_v2_for(ctx, symbol, param)
+
+    return build
+
+
+def _build_rl_v2_for(ctx: ExperimentContext, symbol: str, param: str) -> BuiltPipeline:
+    """Improved RL baseline: seed-ensemble PPO from ``sentinel/eval/rl_v2.py`` (needs the rl extra)."""
+
+    from sentinel.eval.rl_v2 import EnsemblePolicy, RLv2Strategy
+
+    params = dict(ctx.strategy_params or {})
+    path = params.get(param)
+    if path is None:
+        msg = f"this pipeline needs strategy_params[{param!r}] (an ensemble dir from rl_v2.train_ensemble)"
+        raise ValueError(msg)
+    inner = RLv2Strategy(policy=EnsemblePolicy(path), prehistory=ctx.prehistory.get(symbol.upper()))
+    strategy = InstrumentedStrategy(inner, cadence=rule_cadence(ctx))
+
+    def summarize() -> dict[str, Any]:
+        summary = strategy.summary()
+        summary["policy"] = str(path)
+        summary["mean_target"] = (sum(inner.targets) / len(inner.targets)) if inner.targets else None
+        return summary
+
+    return BuiltPipeline(kind="rule", strategy=strategy, summarize=summarize)
 
 
 PIPELINES: dict[str, PipelineSpec] = {
@@ -236,6 +305,13 @@ PIPELINES: dict[str, PipelineSpec] = {
         config={"strategy": "sma_cross"},
         build=_build_rule(_sma_cross),
     ),
+    "sma_trend": PipelineSpec(
+        name="sma_trend",
+        kind="rule",
+        description="Rule baseline: long while SMA(20) > SMA(50) (state-based, warm-started; valid at any cadence).",
+        config={"strategy": "sma_trend"},
+        build=_build_rule(_sma_trend),
+    ),
     "buy_hold": PipelineSpec(
         name="buy_hold",
         kind="rule",
@@ -251,7 +327,34 @@ PIPELINES: dict[str, PipelineSpec] = {
             "Sentinel rows; 5-tier rating mapped to the mandate allowance. Needs `uv sync --extra tradingagents`."
         ),
         config={"system": "tradingagents"},
-        build=_build_tradingagents,
+        build=_build_tradingagents(),
+    ),
+    "tradingagents_price": PipelineSpec(
+        name="tradingagents_price",
+        kind="agent",
+        description=(
+            "TradingAgents with only its market (price/indicator) analyst: the same information Sentinel "
+            "sees in replay (no news, social or fundamentals). Information-parity variant."
+        ),
+        config={"system": "tradingagents", "analysts": ["market"]},
+        build=_build_tradingagents(("market",)),
+    ),
+    "rl_v2": PipelineSpec(
+        name="rl_v2",
+        kind="rule",
+        description=(
+            "Improved RL baseline: PPO seed ensemble, weekly decisions, 0/50/100% target exposure, "
+            "drawdown-penalised reward, trained on many stocks (strategy_params['rl_v2_policy'])."
+        ),
+        config={"strategy": "rl_v2"},
+        build=_build_rl_v2("rl_v2_policy"),
+    ),
+    "rl_v2_cautious": PipelineSpec(
+        name="rl_v2_cautious",
+        kind="rule",
+        description="rl_v2 trained with a larger drawdown penalty (strategy_params['rl_v2_cautious_policy']).",
+        config={"strategy": "rl_v2_cautious"},
+        build=_build_rl_v2("rl_v2_cautious_policy"),
     ),
     "finrl": PipelineSpec(
         name="finrl",
