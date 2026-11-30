@@ -533,6 +533,9 @@ def eval_run(
         str | None, typer.Option("--experiment", help="Experiment id (default: derived from args)")
     ] = None,
     cadence: Annotated[str, typer.Option("--cadence", help="Agent decision cadence: daily|weekly|monthly|N")] = "weekly",
+    rule_cadence: Annotated[
+        str, typer.Option("--rule-cadence", help="Rule/RL pipelines decide 'daily' (every bar) or on the 'same' bars as the agents")
+    ] = "daily",
     csv: Annotated[
         list[str] | None,
         typer.Option("--csv", help="Offline OHLCV as SYMBOL=path.csv (repeatable); default: data router"),
@@ -584,6 +587,7 @@ def eval_run(
         end=date.fromisoformat(end),
         pipelines=list(pipeline),
         cadence=normalized_cadence,
+        rule_cadence=rule_cadence,
         starting_cash=starting_cash,
         strategy_params={
             "short_window": short_window,

@@ -51,7 +51,10 @@ class ExperimentSpec:
     start: date
     end: date
     pipelines: Sequence[str]
-    cadence: str | int = "weekly"  # agent pipelines decide on this cadence; rules decide every bar
+    cadence: str | int = "weekly"  # agent pipelines decide on this cadence
+    # "daily": rule/RL pipelines decide every bar (historical behaviour). "same": they decide
+    # only on the agents' decision bars, so every system trades at the same frequency.
+    rule_cadence: str = "daily"
     starting_cash: float | None = None
     commission_usd: float | None = None
     slippage_bps: float | None = None
@@ -85,6 +88,7 @@ class ExperimentSpec:
                 "end": self.end.isoformat(),
                 "pipelines": list(self.pipelines),
                 "cadence": self.cadence,
+                "rule_cadence": self.rule_cadence,
                 "starting_cash": self.starting_cash,
                 "commission_usd": self.commission_usd,
                 "slippage_bps": self.slippage_bps,
@@ -234,7 +238,7 @@ async def _run_one(
     decision_summary = built.summarize()
     row_config: dict[str, Any] = {
         **pipeline_spec.config,
-        "cadence": spec.cadence if built.kind == "agent" else "daily",
+        "cadence": spec.cadence if built.kind == "agent" or spec.rule_cadence == "same" else "daily",
     }
     if built.kind == "rule" and spec.strategy_params:
         row_config["strategy_params"] = {

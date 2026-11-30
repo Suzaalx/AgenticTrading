@@ -47,6 +47,9 @@ PROVIDER_MAP: dict[str, tuple[str, str | None]] = {
     "anthropic": ("anthropic", "ANTHROPIC_API_KEY"),
 }
 TIMEOUT_KEY = "sentinel_request_timeout"  # our key; TradingAgents ignores unknown config keys
+# Our key: which TradingAgents analysts to run. ("market",) gives it the same price/indicator-only
+# information Sentinel has in replay (no news, social or fundamentals) - the information-parity variant.
+ANALYSTS_KEY = "sentinel_selected_analysts"
 # Share of the mandate allowance (max_position_pct_equity) each rating buys or sells.
 RATING_ACTIONS: dict[str, tuple[str, float]] = {
     "buy": ("BUY", 1.0),
@@ -84,6 +87,7 @@ def tradingagents_config(
     max_retries: int = 8,
     request_timeout: float = 120.0,
     max_tokens: int | None = 4096,
+    selected_analysts: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Build a TradingAgents config from Sentinel's LLM settings (same models, isolated files)."""
 
@@ -110,6 +114,8 @@ def tradingagents_config(
         memory_log_path=str(workdir / "memory" / "trading_memory.md"),
     )
     config[TIMEOUT_KEY] = request_timeout
+    if selected_analysts:
+        config[ANALYSTS_KEY] = tuple(selected_analysts)
     return config
 
 
@@ -301,7 +307,10 @@ def default_graph_factory(config: dict[str, Any]) -> Callable[[list[Any]], Any]:
 
         trading_graph.create_tier_client = with_timeout
         try:
-            return trading_graph.TradingAgentsGraph(debug=False, config=config, callbacks=callbacks)
+            extra: dict[str, Any] = {}
+            if config.get(ANALYSTS_KEY):
+                extra["selected_analysts"] = tuple(config[ANALYSTS_KEY])
+            return trading_graph.TradingAgentsGraph(debug=False, config=config, callbacks=callbacks, **extra)
         finally:
             trading_graph.create_tier_client = original
 
