@@ -322,3 +322,40 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def fig_decision_quality() -> None:
+    """Every LLM-window decision: the view taken vs the stock's next-10-day return (needs decision_quality.py)."""
+
+    path = OUT / "decision_views.csv"
+    if not path.exists():
+        return
+    d = pd.read_csv(path)
+    systems = ["sentinel_debate_on", "sentinel_debate_off_judge", "tradingagents_price", "rl_v2_cautious", "sma_trend"]
+    views = [(1, "bullish /\nOverweight / long"), (0, "neutral /\nHold / half"), (-1, "bearish /\nflat")]
+    fig, ax = plt.subplots(figsize=(11, 4.2))
+    rng = np.random.default_rng(1)
+    width = 0.8 / len(systems)
+    for i, p in enumerate(systems):
+        for k, (v, _) in enumerate(views):
+            y = d[(d.system == p) & (d.view == v)].fwd * 100
+            if y.empty:
+                continue
+            x = k + (i - (len(systems) - 1) / 2) * width
+            ax.scatter(x + rng.uniform(-width / 4, width / 4, len(y)), y, s=16, color=COLORS[p], alpha=0.55, edgecolor="none")
+            ax.plot([x - width * 0.4, x + width * 0.4], [y.mean()] * 2, color=COLORS[p], lw=2.5)
+    for p in systems:
+        ax.scatter([], [], color=COLORS[p], s=30, label=LABELS[p])
+    ax.axhline(0, color=MUTED, lw=0.8)
+    ax.set_xticks(range(len(views)), [lab for _, lab in views])
+    ax.set_ylabel("Stock return over the next 10 trading days (%)")
+    ax.set_title("What happened after each call (dots = decisions, bars = mean), LLM window, 4 stocks", loc="left", fontsize=11)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=8.5, ncol=1)
+    ax.grid(axis="x", visible=False)
+    fig.tight_layout()
+    fig.savefig(OUT / "fig_decision_quality.png", dpi=200)
+    plt.close(fig)
+
+
+if __name__ == "__main__" and (OUT / "decision_views.csv").exists():
+    fig_decision_quality()

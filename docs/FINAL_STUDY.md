@@ -40,3 +40,19 @@ buy-and-hold) and a smaller drawdown than buy-and-hold in 89% of cases. In the L
 TradingAgents (price-only) rated NVDA Overweight 5/7 times while it fell 30.6% and lost 18.1% there
 (mean -4.5%, lowest of seven systems). Tokens per decision: Sentinel 15.1k without the debate, 21.8k
 with it, TradingAgents 83.0k. 0 failed LLM decisions.
+
+## Decision quality and significance (`scripts/decision_quality.py`, no LLM calls)
+
+Run: `uv run --extra rl --with scipy python scripts/decision_quality.py` -> `docs/study/decision_quality.md`.
+
+- **Hit rates.** Every system's view on the 28 LLM-window decision dates, scored on the next 10 trading
+  days: LLM systems 42-55% right; every Wilson 95% interval includes 50%. Rule/RL views over the 28
+  stock-quarters (160-360 weekly calls): 52-55%, best p = 0.09. No system beat a coin flip.
+- **Full-size replay.** The LLM calls sized at 100% (bullish -> long, bearish -> flat, neutral -> keep):
+  Sentinel's best +4.0% (AAPL, debate off); TradingAgents -34.4% on NVDA. Under-sizing was not hiding
+  good calls.
+- **View separation.** Next-10-day return after Sentinel bearish vs neutral plans: -3.5% vs +1.5%
+  (permutation p = 0.11, driven by two NVDA calls); TradingAgents Overweight vs Hold: -2.8% vs +1.8% (p = 0.09).
+- **Paired tests vs buy-and-hold (28 stock-quarters, quarter-cluster bootstrap).** Drawdown reduction is
+  significant (cautious RL shallower in 24/28, +4.3 pts, CI +3.1 to +5.6; SMA trend +6.9 pts); Sharpe and
+  return differences are not (cautious RL Sharpe +0.11, CI -0.25 to +0.41).
